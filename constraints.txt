@@ -18,16 +18,16 @@
 # Оновлення (раз на квартал або після pip-audit):
 #   python3 -m venv /tmp/v && grep -vi '^adafruit' requirements.txt | /tmp/v/bin/pip install -r /dev/stdin
 #   /tmp/v/bin/pip freeze  -> перенести НЕпрямі пакети сюди, прогнати тести й scripts/audit_deps.sh
-# Складено 2026-09-30 у чистому venv (Python 3.12; усі пакети нижче - pure-Python).
+# Складено 2026-09-30, оновлено 2026-11-14 (certifi, click, MarkupSafe, grpcio-reflection) у чистому venv (Python 3.12; усі пакети нижче - pure-Python).
 blinker==1.9.0
-certifi==2026.7.22
+certifi==2026.10.23
 charset-normalizer==3.5.2
-click==8.5.0
-grpcio-reflection==1.84.0
+click==8.5.1
+grpcio-reflection==1.85.1
 idna==3.20
 itsdangerous==2.2.0
 Jinja2==3.1.6
-MarkupSafe==3.0.3
+MarkupSafe==3.0.4
 typing_extensions==4.16.0
 urllib3==2.8.0
 Werkzeug==3.1.9
