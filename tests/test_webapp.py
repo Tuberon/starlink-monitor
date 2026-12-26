@@ -201,6 +201,7 @@ def test_manual_check_updates_sends_target_version_notification(client, monkeypa
 
     resp = client.post("/api/check-updates")
     assert resp.status_code == 200
+    webapp_module._notifier.submit(lambda: None).result()
 
     assert len(sent) == 1
     assert "2026.03.03.mr75126.1" in sent[0]
@@ -367,6 +368,7 @@ def test_reboot_dish_success_logs_event_and_notifies(client):
     with patch.object(webapp.client, "reboot_dish", return_value=(True, "ok")), \
          patch("app.telegram_notify.send_message") as mock_notify:
         resp = client.post("/api/reboot-dish")
+        webapp._notifier.submit(lambda: None).result()   # дочекатись фонової відправки
     data = resp.get_json()
     assert data["success"] is True
     events = db.get_recent_events(10)
@@ -380,6 +382,7 @@ def test_reboot_dish_failure_reports_error_message(client):
     with patch.object(webapp.client, "reboot_dish", return_value=(False, "timeout")), \
          patch("app.telegram_notify.send_message") as mock_notify:
         resp = client.post("/api/reboot-dish")
+        webapp._notifier.submit(lambda: None).result()   # дочекатись фонової відправки
     data = resp.get_json()
     assert data["success"] is False
     assert "Не вдалося" in mock_notify.call_args[0][0]
@@ -515,30 +518,16 @@ def test_restore_applies_known_devices(client):
 
 
 def test_restore_handles_malformed_payload_without_crashing(client):
-    """Edge case: payload з format_version, але зіпсованими полями (напр. known_devices — рядок, не
-    список). Головна гарантія — НЕ 500 (виняток спіймано, success=False), а не конкретне значення
-    success: "not-a-list" ітерується як символи, merge_known_devices() ігнорує їх без dish_id.
-    """
-    resp = client.post(
-        "/api/settings-restore",
-        data=json.dumps({"format_version": 3, "known_devices": "not-a-list"}),
-        content_type="application/json",
-    )
-    assert resp.status_code == 200
-    assert "success" in resp.get_json()
+    """Зіпсоване поле відхиляє весь restore з 400, а не 500."""
+    resp = client.post("/api/settings-restore", json={"format_version": 3, "known_devices": "not-a-list"})
+    assert resp.status_code == 400
+    assert resp.get_json()["success"] is False
 
 
-def test_restore_exception_path_returns_success_false(client):
-    """Реальний виняток (не толерантний edge case) МАЄ повернути
-    success=False, не поширюватись як 500."""
-    resp = client.post(
-        "/api/settings-restore",
-        data=json.dumps({"format_version": 3, "env_params": "not-a-dict"}),
-        content_type="application/json",
-    )
-    assert resp.status_code == 200
-    data = resp.get_json()
-    assert data["success"] is False
+def test_restore_rejects_non_dict_env_params(client):
+    resp = client.post("/api/settings-restore", json={"format_version": 3, "env_params": "not-a-dict"})
+    assert resp.status_code == 400
+    assert resp.get_json()["success"] is False
 
 
 # ---- /api/env-config ----
@@ -869,16 +858,14 @@ def test_events_limit_clamped(client, query, expected):
     assert len(r.get_json()) == expected
 
 
-def test_settings_restore_router_target_and_env_error_branches(client):
-    """Гілки відновлення, що раніше перевірялись лише разовим зліпком."""
+def test_settings_restore_bad_env_value_changes_nothing(client):
+    """Все або нічого: хибний env-параметр не дає записати й решту полів."""
     r = client.post("/api/settings-restore", json={
         "format_version": 1, "router_target_version": "2026.09.09.mr85833",
         "env_params": {"STARLINK_WEBUI_PORT": "не число"},
     }).get_json()
-    assert r["success"] is True
-    assert "очікувана версія роутера" in r["message"]
-    assert "параметри моніторингу - помилка:" in r["message"]
-    assert db.get_setting("router_target_version") == "2026.09.09.mr85833"
+    assert r["success"] is False
+    assert not db.get_setting("router_target_version")
 
 
 @pytest.mark.parametrize("key,value", [

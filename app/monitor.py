@@ -218,6 +218,23 @@ class Watchdog:
         # роутера (окремий цикл, без власного dish_id у RouterInfo) до
         # того самого фізичного Mini в таблиці known_devices.
         self.last_known_dish_id: Optional[str] = None
+        # Аптайм тарілки з останнього успішного опитування (None - тарілка не відповідає); потрібен
+        # reboot-для-оновлення, зокрема з циклу роутера, який власного аптайму не має.
+        self.dish_uptime_s: Optional[int] = None
+        # (версія, з якої працює роутер, версії слотів) з останнього опитування; None - невідомо/роутер не відповідає.
+        self.router_slots: Optional[tuple[str, dict[str, str]]] = None
+        # (компонент, id пристрою) -> (bootcount, причини) з попереднього опитування; для події boot.
+        # shortcut: не переживає перезапуск монітора (перший зчитаний bootcount мовчки стає базою), зберігати в БД, якщо цього бракуватиме.
+        self._boot_seen: dict[tuple[str, str], tuple[int, dict[str, int]]] = {}
+        # dish_id -> (оновлення готове, триває відлік) для події swupdate.
+        self._swupdate_seen: dict[str, tuple[bool, bool]] = {}
+        # (dish_id, момент старту завантаження за monotonic), у якому тарілка перейшла на новішу версію.
+        # monotonic, а не time(): Pi без RTC, NTP стрибає після появи інтернету через той самий Starlink.
+        self._dish_fresh_boot: Optional[tuple[str, float]] = None
+        self._started_mono = time.monotonic()
+        self._dish_versions: dict[str, str] = {}
+        # monotonic-час, відколи роутер безперервно не може перевірити оновлення; None - не застряг.
+        self._router_check_failed_since: Optional[float] = None
         # Групування спаму reboot-сповіщень: якщо стається кілька
         # ребутів поспіль за короткий час (флап), кожен окремий
         # "🔁 перезавантажено" - спам. reboot_notify_ts - timestamps
@@ -419,13 +436,24 @@ class Watchdog:
             self.consecutive_failures = 0
             self.first_failure_ts = None
             self._notify_first_dish_connection(status)
-            if status.dish_id:
-                self.last_known_dish_id = status.dish_id
-            services.upsert_dish_and_notify(status, self._notify)
+            # Без dish_id скидаємо: інакше версія роутера нової тарілки запишеться на стару.
+            self.last_known_dish_id = status.dish_id or None
+            self.dish_uptime_s = status.uptime_s
+            updated = services.upsert_dish_and_notify(status, self._notify)
+            # Ручна перевірка (webui/бот) могла записати нову версію в БД раніше за нас - звіряємо і з власною.
+            seen = self._dish_versions.get(status.dish_id)
+            self._dish_versions[status.dish_id] = status.software_version
+            if (updated or (seen and db.is_older_version(seen, status.software_version))) and status.uptime_s is not None:
+                self._dish_fresh_boot = (status.dish_id, time.monotonic() - status.uptime_s)
+            self._log_boot_change("dish", status.dish_id, status.bootcount, reason=status.reboot_reason)
+            self._log_swupdate_change(status)
             self._log_update_state_change(status)
             self._log_alerts_change(status)
             self._maybe_reboot_for_update(status)
+            self._publish_reboot_risk()
         elif not self.client.router_reachable():
+            self.last_known_dish_id = self.dish_uptime_s = self.router_slots = None
+            self._publish_reboot_risk()
             if self.first_failure_ts is None:
                 self.first_failure_ts = time.monotonic()
             self._router_down_polls += 1
@@ -435,6 +463,8 @@ class Watchdog:
             # тихо чекаємо, лічильник збоїв dish не росте
         else:
             self._router_down_polls = 0
+            self.last_known_dish_id = self.dish_uptime_s = self.router_slots = None   # тарілка не відповідає: можливо, її замінили
+            self._publish_reboot_risk()
             if self.starlink_offline_since is not None:
                 # роутер повернувся раніше за dish (dish ще завантажується) -
                 # далі звичайний watchdog з нульового лічильника
@@ -523,12 +553,6 @@ class Watchdog:
                 if alert not in self.MUTED_DISH_ALERTS:
                     self._notify(i18n.t("tg_dish_alert_new", label=label))
             for alert in sorted(resolved):
-                # obstruction_map_reset - Starlink періодично скидає
-                # карту перешкод сам по собі як частину нормальної
-                # роботи (не аварійна подія) - навмисно не журналюється
-                # взагалі, на відміну від решти resolved-алертів.
-                if alert == "obstruction_map_reset":
-                    continue
                 label = labels.alert_label(alert)
                 db.insert_event(
                     "dish_alert_resolved",
@@ -573,15 +597,40 @@ class Watchdog:
         try:
             info = self.client.get_router_info()
             db.set_router_status(info.to_dict())
+            self.router_slots = (info.software_version, info.slots) if info.online else None
+            self._publish_reboot_risk()
+            self._track_router_check_failure(info)
             if not info.online:
                 logger.debug("Роутер недоступний: %s", info.error)
                 return
             services.upsert_router_and_notify(info, self.last_known_dish_id, self._notify)
+            self._log_boot_change("router", info.router_id, info.bootcount, info.boot_reasons, info.slots, info.software_version)
             self._log_router_update_state_change(info)
             self._log_router_alerts_change(info)
             self._maybe_reboot_for_router_update(info)
+            self._maybe_reboot_for_stuck_router(info)
         except Exception as e:
             logger.warning("Не вдалося опитати роутер: %s", e)
+
+    def _log_boot_change(self, component: str, unit_id: str, bootcount: int, reasons: Optional[dict[str, int]] = None,
+                         slots: Optional[dict[str, str]] = None, running: str = "", reason: str = "") -> None:
+        """Подія "boot" при кожній зміні bootcount: причини завантажень і слоти прошивки поряд із
+        firmware_change/dish_reboot показують, чи "відкат" - це завантаження з іншого слота."""
+        if not unit_id or bootcount <= 0:
+            return
+        reasons = reasons or {}
+        prev = self._boot_seen.get((component, unit_id))
+        self._boot_seen[(component, unit_id)] = (bootcount, reasons)
+        if prev is None or prev[0] == bootcount:
+            return
+        extra = i18n.t("ev_boot_reason", reason=reason) if reason else ""
+        if reasons:
+            diff = ", ".join(f"{k}: {prev[1].get(k, 0)}→{v}" for k, v in sorted(reasons.items()) if v != prev[1].get(k, 0)) or "—"
+            extra += i18n.t("ev_boot_reasons", total=" ".join(f"{k}:{v}" for k, v in sorted(reasons.items())), diff=diff)
+        if slots:
+            extra += i18n.t("ev_boot_slots", even=slots.get("even") or "—", odd=slots.get("odd") or "—", running=running or "—")
+        self._event("boot", i18n.t("ev_boot", component=services.component_text(component, services.COMPONENT_NAME),
+                                   unit=unit_id, old=prev[0], new=bootcount, extra=extra))
 
     def _log_router_update_state_change(self, info: RouterInfo) -> None:
         """Пише подію в журнал кожного разу, коли змінюється стан оновлення ПЗ роутера."""
@@ -666,13 +715,26 @@ class Watchdog:
                 config.MIN_REBOOT_INTERVAL_SEC,
             )
             return
+        if self._router_firmware_unconfirmed():
+            logger.info("Оновлення ПЗ %s готове, але роутер ще не підтвердив нову прошивку (слоти різні або невідомі): чекаю", name_uk)
+            return
+        if self._dish_firmware_unconfirmed():
+            logger.info(
+                "Оновлення ПЗ %s готове, але тарілка на свіжій прошивці лише %d с (мін. %d с): чекаю підтвердження",
+                name_uk, self.dish_uptime_s, config.UPDATE_REBOOT_MIN_UPTIME_SEC,
+            )
+            return
 
-        logger.warning("Оновлення ПЗ %s готове до встановлення (%s) — ініціюю reboot Starlink Mini", name_uk, reason)
-        self._event(
-            "watchdog_trigger",
-            f"Оновлення ПЗ {name_uk} готове до встановлення ({reason}) — ініціюю reboot",
-            success=True,
+        text = services.component_text(component, services.COMPONENT_UPDATE)
+        self._reboot_for_update(
+            now, f"Оновлення ПЗ {name_uk} готове до встановлення ({reason}) — ініціюю reboot",
+            i18n.t("tg_auto_reboot_update", component=text, reason=reason),
+            lambda msg: i18n.t("tg_auto_reboot_update_failed", component=text, msg=msg),
         )
+
+    def _reboot_for_update(self, now: float, event: str, ok_text: str, failed_text: Callable[[str], str]) -> None:
+        logger.warning("%s", event)
+        self._event("watchdog_trigger", event, success=True)
         ok, msg = self.client.reboot_dish()
         self._event("dish_reboot", msg, success=ok)
         # last_reboot_ts оновлюється завжди, навіть при невдачі - той самий
@@ -681,9 +743,44 @@ class Watchdog:
         # спробу негайно, а почекати MIN_REBOOT_INTERVAL_SEC).
         self.last_reboot_ts = now
         if ok:
-            self._notify_reboot(i18n.t("tg_auto_reboot_update", component=services.component_text(component, services.COMPONENT_UPDATE), reason=reason))
+            self._notify_reboot(ok_text)
         else:
-            self._notify(i18n.t("tg_auto_reboot_update_failed", component=services.component_text(component, services.COMPONENT_UPDATE), msg=msg))
+            self._notify(failed_text(msg))
+
+    # shortcut: якщо роутер так і не синхронізує слоти, після цього аптайму тарілки reboot усе одно дозволено.
+    ROUTER_CONFIRM_MAX_WAIT_SEC = 2700
+
+    def _router_firmware_unconfirmed(self) -> bool:
+        """Роутер працює з НОВІШОГО слота, а другий слот ще старий: пробне завантаження не підтверджене
+        (підтвердження = нова версія скопійована в обидва слоти), reboot зараз відкотив би прошивку.
+        Невідомі слоти (щойно стартував монітор, пропущене опитування) - теж "не підтверджено"."""
+        if self.dish_uptime_s is not None and self.dish_uptime_s >= self.ROUTER_CONFIRM_MAX_WAIT_SEC:
+            return False
+        if self.router_slots is None:
+            return True
+        return services.router_firmware_unconfirmed(*self.router_slots)
+
+    # Розбіжність оцінки старту завантаження між опитуваннями (затримка gRPC, округлення аптайму).
+    BOOT_MATCH_TOLERANCE_SEC = 120
+
+    def _dish_firmware_unconfirmed(self) -> bool:
+        """Тарілка менше UPDATE_REBOOT_MIN_UPTIME_SEC у завантаженні, яке може бути пробним для нової прошивки:
+        версію змінено саме в ньому, або воно почалось до старту монітора (зміну могли не побачити)."""
+        min_uptime = config.UPDATE_REBOOT_MIN_UPTIME_SEC
+        if not min_uptime or self.dish_uptime_s is None or self.dish_uptime_s >= min_uptime:
+            return False
+        boot_start = time.monotonic() - self.dish_uptime_s
+        fresh = self._dish_fresh_boot
+        if fresh and fresh[0] == self.last_known_dish_id and abs(boot_start - fresh[1]) < self.BOOT_MATCH_TOLERANCE_SEC:
+            return True
+        return boot_start < self._started_mono
+
+    def _publish_reboot_risk(self) -> None:
+        """Для попередження на ручному reboot (веб - окремий процес). Тут слоти роутера без запобіжника
+        ROUTER_CONFIRM_MAX_WAIT_SEC: поки вони різні, reboot відкочує прошивку."""
+        router = self.router_slots is not None and services.router_firmware_unconfirmed(*self.router_slots)
+        risk = "dish" if self._dish_firmware_unconfirmed() else "router" if router else ""
+        db.claim_setting(services.REBOOT_RISK_KEY, risk)
 
     def _maybe_reboot_for_router_update(self, info: RouterInfo) -> None:
         """Автоматичний reboot усього Starlink Mini, коли роутерний компонент
@@ -697,6 +794,40 @@ class Watchdog:
             return
         reason = info.update_state if info.update_state == "REBOOT_PENDING" else "install_pending"
         self._reboot_for_update_ready("router", reason)
+
+    # Коротші збої перевірки (до ~3 хв) минають самі й закінчуються завантаженням.
+    ROUTER_CHECK_FAILED_MIN_SEC = 300
+
+    def _track_router_check_failure(self, info: RouterInfo) -> None:
+        if info.online and info.update_state in ("GETTING_TARGET_VERSION_FAILED", "GETTING_TARGET_VERSION_EXHAUSTED"):
+            if self._router_check_failed_since is None:
+                self._router_check_failed_since = time.monotonic()
+        elif not (info.online and info.update_state == "GETTING_TARGET_VERSION"):   # повторна спроба - ще не успіх
+            self._router_check_failed_since = None
+
+    def _maybe_reboot_for_stuck_router(self, info: RouterInfo) -> None:
+        """Роутер на старій прошивці застряг на "помилка перевірки оновлення": сам він із цього не виходить, а
+        reboot дає нову спробу (журнал 17-21.12). Повтор - коли аптайм знову досягне порога."""
+        min_uptime = config.ROUTER_STUCK_REBOOT_UPTIME_SEC
+        since = self._router_check_failed_since
+        if not min_uptime or since is None or time.monotonic() - since < self.ROUTER_CHECK_FAILED_MIN_SEC:
+            return
+        if self.dish_uptime_s is None or self.dish_uptime_s < min_uptime or not db.get_auto_reboot_enabled():
+            return
+        now = time.time()
+        self._clamp_future_timestamps(now)
+        if now - self.last_reboot_ts < config.MIN_REBOOT_INTERVAL_SEC:
+            return
+        # Слоти без запобіжника ROUTER_CONFIRM_MAX_WAIT_SEC: 21.12 reboot після нього відкотив роутер.
+        if (self.prev_update_state in self.DOWNLOADING_UPDATE_STATES or self._dish_firmware_unconfirmed()
+                or services.router_firmware_unconfirmed(info.software_version, info.slots)):
+            return
+        if not services.router_firmware_outdated(info.software_version):
+            return
+        self._reboot_for_update(
+            now, f"Роутер застряг на перевірці оновлення (аптайм {self.dish_uptime_s // 60} хв) — ініціюю reboot",
+            i18n.t("tg_auto_reboot_router_stuck"), lambda msg: i18n.t("tg_auto_reboot_router_stuck_failed", msg=msg),
+        )
 
     def _maybe_reboot_for_update(self, status: DishStatus) -> None:
         if not db.get_auto_reboot_enabled():
@@ -738,6 +869,18 @@ class Watchdog:
             self._sender.submit(job, "backup")
         else:
             job()
+
+    def _log_swupdate_change(self, status: DishStatus) -> None:
+        """Подія "swupdate", коли змінюється готовність до reboot або з'являється/зникає відлік
+        (не на кожну секунду відліку)."""
+        wait = status.swupdate_reboot_wait_s
+        key = (status.swupdate_reboot_ready, wait is not None and wait > 0)
+        if not status.dish_id or key == self._swupdate_seen.get(status.dish_id, (False, False)):
+            return
+        self._swupdate_seen[status.dish_id] = key
+        self._event("swupdate", i18n.t(
+            "ev_swupdate", unit=status.dish_id, ready=i18n.t("ev_yes" if key[0] else "ev_no"),
+            wait="—" if wait is None or wait < 0 else wait))
 
     def _event(self, kind: str, message: str, success: bool = True) -> None:
         """Запис у журнал подій на шляхах перезавантаження, що ніколи не

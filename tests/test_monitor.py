@@ -34,9 +34,9 @@ def test_reboot_notify_below_threshold_sends_normally(watchdog):
     """Менше REBOOT_SPAM_THRESHOLD сповіщень поспіль - надсилаються
     без групування."""
     config.REBOOT_SPAM_THRESHOLD = 3
-    with patch("time.time", return_value=1000.0):
+    with patch("time.monotonic", return_value=1000.0):
         watchdog._notify_reboot("🔁 reboot 1")
-    with patch("time.time", return_value=1100.0):
+    with patch("time.monotonic", return_value=1100.0):
         watchdog._notify_reboot("🔁 reboot 2")
     assert watchdog.sent == ["🔁 reboot 1", "🔁 reboot 2"]
 
@@ -49,7 +49,7 @@ def test_reboot_notify_threshold_reached_mutes_silently(watchdog):
     config.REBOOT_SPAM_WINDOW_SEC = 1800
     now = 1000.0
     for i in range(3):
-        with patch("time.time", return_value=now + i * 100):
+        with patch("time.monotonic", return_value=now + i * 100):
             watchdog._notify_reboot(f"🔁 reboot {i}")
     # Лише перші 2 (до порогу) реально надіслані - 3-й (що досяг
     # порогу) НЕ надсилає жодного повідомлення взагалі.
@@ -64,13 +64,13 @@ def test_reboot_notify_further_reboots_silently_counted(watchdog):
     config.REBOOT_SPAM_THRESHOLD = 3
     now = 1000.0
     for i in range(3):
-        with patch("time.time", return_value=now + i * 100):
+        with patch("time.monotonic", return_value=now + i * 100):
             watchdog._notify_reboot(f"🔁 reboot {i}")
     count_before = len(watchdog.sent)
 
-    with patch("time.time", return_value=now + 300):
+    with patch("time.monotonic", return_value=now + 300):
         watchdog._notify_reboot("🔁 reboot 4")
-    with patch("time.time", return_value=now + 400):
+    with patch("time.monotonic", return_value=now + 400):
         watchdog._notify_reboot("🔁 reboot 5")
 
     assert len(watchdog.sent) == count_before  # без нових повідомлень
@@ -84,17 +84,17 @@ def test_reboot_spam_recovery_sends_summary_and_resets(watchdog):
     config.REBOOT_SPAM_WINDOW_SEC = 1800
     now = 1000.0
     for i in range(3):
-        with patch("time.time", return_value=now + i * 100):
+        with patch("time.monotonic", return_value=now + i * 100):
             watchdog._notify_reboot(f"🔁 reboot {i}")
     assert watchdog.reboot_spam_muted is True
     # muted_reboot_count рахує ЛИШЕ reboot ПІСЛЯ активації групування
     # (включно з тим, що її активував) - ще 2 після порогу дають 3.
-    with patch("time.time", return_value=now + 300):
+    with patch("time.monotonic", return_value=now + 300):
         watchdog._notify_reboot("🔁 reboot 3")
-    with patch("time.time", return_value=now + 400):
+    with patch("time.monotonic", return_value=now + 400):
         watchdog._notify_reboot("🔁 reboot 4")
 
-    with patch("time.time", return_value=now + 400 + config.REBOOT_SPAM_WINDOW_SEC + 10):
+    with patch("time.monotonic", return_value=now + 400 + config.REBOOT_SPAM_WINDOW_SEC + 10):
         watchdog._check_reboot_spam_recovery()
 
     assert "припинились" in watchdog.sent[-1]
@@ -110,12 +110,12 @@ def test_reboot_spam_new_cycle_after_recovery_behaves_normally(watchdog):
     config.REBOOT_SPAM_WINDOW_SEC = 1800
     now = 1000.0
     for i in range(3):
-        with patch("time.time", return_value=now + i * 100):
+        with patch("time.monotonic", return_value=now + i * 100):
             watchdog._notify_reboot(f"🔁 reboot {i}")
-    with patch("time.time", return_value=now + 200 + config.REBOOT_SPAM_WINDOW_SEC + 10):
+    with patch("time.monotonic", return_value=now + 200 + config.REBOOT_SPAM_WINDOW_SEC + 10):
         watchdog._check_reboot_spam_recovery()
 
-    with patch("time.time", return_value=now + 200 + config.REBOOT_SPAM_WINDOW_SEC + 20):
+    with patch("time.monotonic", return_value=now + 200 + config.REBOOT_SPAM_WINDOW_SEC + 20):
         watchdog._notify_reboot("🔁 reboot новий цикл")
 
     assert watchdog.sent[-1] == "🔁 reboot новий цикл"
@@ -177,7 +177,7 @@ def test_dish_recovery_notification_sent_by_default(watchdog):
     from app.starlink_client import DishStatus
     config.NOTIFY_DISH_RECOVERY = True
     watchdog.consecutive_failures = 3
-    watchdog.first_failure_ts = time.time() - 10
+    watchdog.first_failure_ts = time.monotonic() - 10
     status = DishStatus(timestamp=time.time(), online=True, uptime_s=100, dish_id="dish1",
                          hardware_version="rev3", software_version="v1")
     watchdog.client.get_status = lambda: status
@@ -193,7 +193,7 @@ def test_dish_recovery_notification_disabled_via_config(watchdog):
     config.NOTIFY_DISH_RECOVERY = False
     try:
         watchdog.consecutive_failures = 3
-        watchdog.first_failure_ts = time.time() - 10
+        watchdog.first_failure_ts = time.monotonic() - 10
         status = DishStatus(timestamp=time.time(), online=True, uptime_s=100, dish_id="dish1",
                              hardware_version="rev3", software_version="v1")
         watchdog.client.get_status = lambda: status
@@ -251,13 +251,13 @@ def test_notifications_not_muted_when_no_failures(watchdog):
 
 def test_notifications_not_muted_before_threshold(watchdog):
     config.NOTIFICATIONS_MUTE_AFTER_SEC = 900
-    watchdog.first_failure_ts = time.time() - 100
+    watchdog.first_failure_ts = time.monotonic() - 100
     assert watchdog._notifications_muted() is False
 
 
 def test_notifications_muted_after_threshold(watchdog):
     config.NOTIFICATIONS_MUTE_AFTER_SEC = 900
-    watchdog.first_failure_ts = time.time() - 1000
+    watchdog.first_failure_ts = time.monotonic() - 1000
     assert watchdog._notifications_muted() is True
 
 
@@ -376,32 +376,6 @@ def test_log_alerts_change_resolved_alert_logs_event(watchdog):
     assert any(e["kind"] == "dish_alert_resolved" for e in events)
 
 
-def test_log_alerts_change_obstruction_map_reset_resolved_not_logged(watchdog):
-    """Starlink сам періодично скидає карту перешкод (нормальна робота, не аварія): зникнення цього alert'а
-    НЕ має створювати запис у журналі, на відміну від решти resolved-алертів.
-    """
-    from app.starlink_client import DishStatus
-    watchdog.prev_alerts = {"obstruction_map_reset"}
-    status = DishStatus(timestamp=time.time(), online=True, active_alerts=[])
-    watchdog._log_alerts_change(status)
-    events = db.get_recent_events(10)
-    assert events == []
-
-
-def test_log_alerts_change_obstruction_map_reset_does_not_block_other_alerts(watchdog):
-    """Контрольний тест: точкове виключення obstruction_map_reset НЕ
-    має вплинути на журналювання ІНШИХ resolved-алертів у тій самій
-    групі змін."""
-    from app.starlink_client import DishStatus
-    watchdog.prev_alerts = {"obstruction_map_reset", "thermal_throttle"}
-    status = DishStatus(timestamp=time.time(), online=True, active_alerts=[])
-    watchdog._log_alerts_change(status)
-    events = db.get_recent_events(10)
-    assert len(events) == 1
-    assert "обмеження через перегрів" in events[0]["message"]
-    assert not any("карта перешкод" in e["message"] for e in events)
-
-
 # ---- poll_router() ----
 
 def test_poll_router_online_updates_status(watchdog):
@@ -501,6 +475,7 @@ def test_reboot_for_update_ready_respects_min_interval(watchdog):
 
 
 def test_reboot_for_update_ready_success_notifies(watchdog):
+    watchdog.router_slots = ("r1", {})   # слоти роутера відомі й синхронні
     watchdog.last_reboot_ts = 0
     with patch.object(watchdog.client, "reboot_dish", return_value=(True, "ok")):
         watchdog._reboot_for_update_ready("dish", "REBOOT_REQUIRED")
@@ -515,6 +490,7 @@ def test_reboot_for_update_ready_failure_notifies_and_updates_ts(db_path):
     wd.sent = []
     wd._notify = lambda t: wd.sent.append(t)
     wd.last_reboot_ts = 0
+    wd.router_slots = ("r1", {})
     with patch.object(wd.client, "reboot_dish", return_value=(False, "timeout")):
         wd._reboot_for_update_ready("dish", "REBOOT_REQUIRED")
     assert any("Не вдалося" in s for s in wd.sent)
@@ -563,7 +539,7 @@ def test_poll_once_recovery_after_long_downtime_shows_duration(watchdog):
     from app.starlink_client import DishStatus
     config.NOTIFICATIONS_MUTE_AFTER_SEC = 900
     watchdog.consecutive_failures = 5
-    watchdog.first_failure_ts = time.time() - 1000  # довше за MUTE_AFTER
+    watchdog.first_failure_ts = time.monotonic() - 1000  # довше за MUTE_AFTER
     status = DishStatus(timestamp=time.time(), online=True, uptime_s=100)
     with patch.object(watchdog.client, "get_status", return_value=status):
         watchdog.poll_once()
@@ -574,7 +550,7 @@ def test_poll_once_recovery_short_downtime_shows_attempt_count(watchdog):
     config.NOTIFICATIONS_MUTE_AFTER_SEC = 900
     from app.starlink_client import DishStatus
     watchdog.consecutive_failures = 3
-    watchdog.first_failure_ts = time.time() - 10
+    watchdog.first_failure_ts = time.monotonic() - 10
     status = DishStatus(timestamp=time.time(), online=True, uptime_s=100)
     with patch.object(watchdog.client, "get_status", return_value=status):
         watchdog.poll_once()
@@ -585,7 +561,7 @@ def test_poll_once_recovery_disabled_via_config(watchdog):
     from app.starlink_client import DishStatus
     config.NOTIFY_DISH_RECOVERY = False
     watchdog.consecutive_failures = 3
-    watchdog.first_failure_ts = time.time() - 10
+    watchdog.first_failure_ts = time.monotonic() - 10
     status = DishStatus(timestamp=time.time(), online=True, uptime_s=100)
     try:
         with patch.object(watchdog.client, "get_status", return_value=status):
@@ -751,7 +727,7 @@ def _go_offline(wd, t0):
     (крок 10 с, починаючи з t0) - підтверджене вимкнення Starlink."""
     wd.client.router_reachable = lambda timeout=2.0: False
     for i in range(wd.STARLINK_OFFLINE_CONFIRM_POLLS):
-        with patch("time.time", return_value=t0 + i * 10), \
+        with patch("time.monotonic", return_value=t0 + i * 10), \
              patch.object(wd.client, "get_status", return_value=_offline_status()):
             wd.poll_once()
     assert wd.starlink_offline_since == t0
@@ -786,7 +762,7 @@ def test_starlink_back_after_long_off_notifies_once_with_duration(watchdog):
     t0 = 1_000_000.0
     _go_offline(watchdog, t0)
     watchdog.client.router_reachable = lambda timeout=2.0: True
-    with patch("time.time", return_value=t0 + 8 * 3600 + 20 * 60), \
+    with patch("time.monotonic", return_value=t0 + 8 * 3600 + 20 * 60), \
          patch.object(watchdog.client, "get_status", return_value=_online_status()):
         watchdog.poll_once()
         watchdog.poll_once()
@@ -801,7 +777,7 @@ def test_starlink_back_after_short_off_no_telegram(watchdog):
     t0 = 1_000_000.0
     _go_offline(watchdog, t0)
     watchdog.client.router_reachable = lambda timeout=2.0: True
-    with patch("time.time", return_value=t0 + 90), \
+    with patch("time.monotonic", return_value=t0 + 90), \
          patch.object(watchdog.client, "get_status", return_value=_online_status()):
         watchdog.poll_once()
     assert watchdog.sent == []
@@ -812,7 +788,7 @@ def test_starlink_back_message_in_english(watchdog):
     db.set_setting("ui_language", "en")
     _go_offline(watchdog, 1000.0)
     watchdog.client.router_reachable = lambda timeout=2.0: True
-    with patch("time.time", return_value=1000.0 + 2 * 3600), \
+    with patch("time.monotonic", return_value=1000.0 + 2 * 3600), \
          patch.object(watchdog.client, "get_status", return_value=_online_status()):
         watchdog.poll_once()
     assert watchdog.sent == ["✅ Starlink is available again, was off for 2 h 0 min"]
@@ -1027,6 +1003,7 @@ def test_broken_db_keeps_min_reboot_interval(watchdog, tmp_path):
 
 
 def test_broken_db_does_not_prevent_update_ready_reboot(watchdog, tmp_path):
+    watchdog.router_slots = ("r1", {})   # слоти роутера відомі й синхронні
     watchdog.last_reboot_ts = 0.0
     _break_db(tmp_path)
     with patch.object(watchdog.client, "reboot_dish", return_value=(True, "ok")) as mock_reboot:
@@ -1173,6 +1150,7 @@ def test_update_ready_reboot_respects_auto_reboot_toggle(watchdog):
     """Перемикач перевіряють ОБИДВІ обгортки (тарілка й роутер), спільна
     функція дії - ні. Гілка "вимкнено" не була покрита жодним тестом, хоча
     це перемикач, який користувач натискає на дашборді."""
+    watchdog.router_slots = ("r1", {})   # слоти роутера відомі й синхронні
     for wrapper, info in ((watchdog._maybe_reboot_for_update, _dish_update_ready()),
                           (watchdog._maybe_reboot_for_router_update, _router_update_ready())):
         watchdog.last_reboot_ts = 0.0
@@ -1283,6 +1261,7 @@ def test_update_ready_reboot_also_recovers_after_clock_step_back(db_path, monkey
     wd, reboots = _watchdog_with_hung_dish(monkeypatch, clock)
     with patch("time.time", side_effect=lambda: clock["t"]):
         wd.last_reboot_ts = clock["t"]
+        wd.router_slots = ("r1", {})
         clock["t"] -= 7200
         wd._reboot_for_update_ready("dish", "тест")
         assert reboots == []
@@ -1308,3 +1287,44 @@ def test_first_connection_of_a_dish_is_notified_once_via_known_devices(watchdog)
     db.upsert_known_device_dish("ut-new", "hw", "v1")           # як це робить poll_once одразу після
     watchdog._notify_first_dish_connection(status)
     assert len(sent) == 1                                       # відома тарілка (навіть після відновлення з backup) - тиша
+
+
+def test_router_slots_guard_holds_past_20_minutes(watchdog):
+    watchdog.router_slots = ("2026.12.03.mr1", {"even": "2026.12.03.mr1", "odd": "2025.10.03.mr1"})
+    watchdog.dish_uptime_s = 1320
+    assert watchdog._router_firmware_unconfirmed()
+    watchdog.dish_uptime_s = watchdog.ROUTER_CONFIRM_MAX_WAIT_SEC
+    assert not watchdog._router_firmware_unconfirmed()
+
+
+def test_update_reboot_waits_while_router_slots_unknown(watchdog):
+    """Щойно стартований монітор чи пропущене опитування тарілки: слотів ще немає - reboot відкотив би
+    прошивку роутера. Після ROUTER_CONFIRM_MAX_WAIT_SEC дозволено навіть без них."""
+    watchdog.router_slots, watchdog.last_reboot_ts = None, 0.0
+    with patch.object(watchdog.client, "reboot_dish", return_value=(True, "ok")) as reboot:
+        watchdog.dish_uptime_s = 1500
+        watchdog._reboot_for_update_ready("dish", "REBOOT_REQUIRED")
+        reboot.assert_not_called()
+        watchdog.dish_uptime_s = watchdog.ROUTER_CONFIRM_MAX_WAIT_SEC
+        watchdog._reboot_for_update_ready("dish", "REBOOT_REQUIRED")
+    reboot.assert_called_once()
+
+
+# ---- Поля тарілки про оновлення: лише журнал ----
+
+def test_dish_update_diagnostics_are_logged_once_per_change(watchdog):
+    from app.starlink_client import DishStatus
+
+    def status(boot, ready, wait):
+        return DishStatus(timestamp=1.0, online=True, dish_id="ut1", bootcount=boot, reboot_reason="SWUPDATE_NOW",
+                          swupdate_reboot_ready=ready, swupdate_reboot_wait_s=wait)
+    events = []
+    watchdog._event = lambda kind, message, success=True: events.append((kind, message))
+    for s in (status(3, False, -1), status(3, False, 90), status(3, False, 80), status(3, True, 0)):
+        watchdog._log_swupdate_change(s)
+    assert [k for k, _ in events] == ["swupdate", "swupdate"]
+    assert "90" in events[0][1]
+    events.clear()
+    watchdog._log_boot_change("dish", "ut1", 3, reason="SWUPDATE_NOW")
+    watchdog._log_boot_change("dish", "ut1", 4, reason="SWUPDATE_NOW")
+    assert len(events) == 1 and "SWUPDATE_NOW" in events[0][1]

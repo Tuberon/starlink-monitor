@@ -26,7 +26,7 @@ Autonomous monitor and watchdog for Starlink Mini on Raspberry Pi Zero 2 W.
    firmware update (dish/router), with shared reboot-loop protection.
 4. Collects Pi metrics and Starlink history in SQLite with auto-cleanup.
 5. Web dashboard (Flask): live metrics, firmware versions,
-   WiFi clients, last 5 log events, manual reboot/update check.
+   WiFi clients, last 10 log events, manual reboot/update check.
    The `/stats` page — full event log.
 6. Telegram: notifications + commands `/status /checkupdates /reboot /id /help` (`/start` is the same as `/help`).
 7. Pi reboot/shutdown from the web interface or a physical GPIO
@@ -174,14 +174,16 @@ Long polling (no webhook), in the `starlink-monitor.service` thread.
   was off for N h" (only if longer than `NOTIFICATIONS_MUTE_AFTER`, 15 min)
 - Firmware rollback (SpaceX occasionally rolls back builds) —
   intentionally not notified, `known_devices` is updated silently
-- **Expected versions** (`/settings`) — comma-separated, only newer ones are accepted
+- **Expected versions** (`/settings`) — comma-separated, only newer ones are accepted;
+  the router and "both reached" notifications are sent only after the router has
+  confirmed the firmware (new version in both slots) — i.e. when the Starlink can be unplugged
 
 ## 💾 Settings backup/restore
 
 On `/settings`: "Download backup" — a JSON with bot token, chat_id,
 auto-reboot, expected firmware versions, device history, and
 overridden monitoring parameters; "Restore from backup" — applies
-the file (device history is only appended, not overwriting existing entries).
+the file (device history is only appended, not overwriting existing entries). Restore is all-or-nothing: every field is validated before the first write, and a malformed field (or an out-of-range monitoring parameter) rejects the whole file without changing anything.
 
 > ⚠️ The bot token in the file is in plain text — keep the backup as a secret.
 
@@ -323,7 +325,7 @@ decision — `docs/decisions-log.md`).
 
 ## ✅ Tests
 
-1125 tests (`pytest-randomly` — resilient to execution order), 27
+1120 tests (`pytest-randomly` — resilient to execution order), 27
 files in `tests/`. Besides stateful logic (reboot-spam grouping,
 target-version notification deduplication, version comparator,
 eth0 fallback for Telegram) — hardware-dependent code (GPIO/SPI
@@ -363,7 +365,7 @@ starlink-monitor/
 ├── app/            # Python: monitoring, Flask, Telegram, GPIO, display, i18n
 ├── templates/      # HTML (index, settings, stats)
 ├── static/         # JS/CSS/icons
-├── tests/          # 1125 tests (27 files), pytest-randomly
+├── tests/          # 1120 tests (27 files), pytest-randomly
 ├── systemd/        # service unit files
 ├── scripts/        # install/update/uninstall + system checks
 ├── docs/           # architecture.md, index.md (full description of every file), decisions-log.md, plan.md
@@ -373,6 +375,10 @@ starlink-monitor/
 ├── mypy.ini              # mypy: strict mode for app/*
 ├── pytest.ini            # pytest settings
 ├── ruff.toml             # ruff: rules F, B, E9, PLE, S
+├── 3D/             # enclosure models
+├── dash_monitor.jpg      # dashboard screenshot
+├── router_diag.py        # router diagnostic report
+├── starlink-monitor.tar.gz   # archive for update.sh
 └── LICENSE               # MIT
 ```
 
@@ -448,6 +454,8 @@ Most important for initial setup:
 | `STARLINK_WEBUI_PORT` | `8080` | web interface port |
 | `STARLINK_HISTORY_DAYS` | `14` | how many days to keep metrics/event history |
 | `STARLINK_MAX_FAILURES` | `6` | how many failed polls before a watchdog reboot |
+| `STARLINK_UPDATE_REBOOT_MIN_UPTIME` | `1320` | min. dish uptime (s) on fresh firmware before an auto-reboot for a firmware update, so it can be confirmed (applies only in the boot where the version changed); `0` = off |
+| `STARLINK_ROUTER_STUCK_REBOOT_UPTIME` | `1500` | dish uptime (s) after which a router on old firmware stuck on "update check failed" is rebooted (repeats each time); `0` = off |
 
 GPIO pins for optional features (button/LED/display) — see the
 corresponding sections above, each optional feature is described
@@ -468,6 +476,8 @@ constraints.txt`; without it pip never upgraded already-installed,
 including system, versions). The hardware `adafruit-*` packages are
 deliberately not pinned. Vulnerability audit: `pip install pip-audit &&
 scripts/audit_deps.sh`.
+
+`update.sh` skips pip only when the dependencies are already INSTALLED: after a successful pip, `install.sh` writes `venv/.deps-hash` (a hash of both files). A failed update (network drop, SD error) does not leave the new code on old packages — the next run sees a different hash and repeats pip.
 
 **Vendored `starlink_grpc.py`.** Its origin is recorded in
 `app/vendor/PROVENANCE` (upstream commit, date, sha256; a test checks

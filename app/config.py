@@ -139,6 +139,13 @@ MAX_LOGGED_CONSECUTIVE_FAILURES = _env_int("STARLINK_MAX_LOGGED_FAILURES", "15")
 
 # reboot при software_update_state==REBOOT_REQUIRED або alerts.install_pending
 AUTO_REBOOT_ON_UPDATE_READY = _env_bool("STARLINK_AUTO_REBOOT_ON_UPDATE", "1")
+# Не перезавантажувати заради оновлення, поки тарілка працює менше цього часу після попереднього
+# запуску: нова прошивка встигає підтвердитись, інакше наступний reboot відкочує її на попередній слот
+# (спостережено: версія жила 6-12 хв). 0 - вимкнути перевірку.
+UPDATE_REBOOT_MIN_UPTIME_SEC = _env_int("STARLINK_UPDATE_REBOOT_MIN_UPTIME", "1320")
+# Аптайм тарілки, після якого роутер, застряглий на "помилка перевірки оновлення", перезавантажується (і
+# повторно - щоразу, як аптайм знову його досягне). Завантаження починались не пізніше 21 хв. 0 - вимкнути.
+ROUTER_STUCK_REBOOT_UPTIME_SEC = _env_int("STARLINK_ROUTER_STUCK_REBOOT_UPTIME", "1500")
 
 # Навмисно НЕ в /settings (EDITABLE_PARAMS): зміна шляху до БД через веб-UI, поки сервіс читає/пише в
 # стару, вимагала б ручної міграції даних, а друкарська помилка виглядала б як "уся історія зникла".

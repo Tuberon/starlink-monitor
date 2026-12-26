@@ -429,7 +429,14 @@ async function refreshEvents() {
 async function handleReboot() {
   const btn = el('rebootBtn');
   const hint = el('rebootHint');
-  if (!confirm(t('confirm_reboot_starlink'))) return;
+  let risk = '';
+  try {
+    risk = (await (await fetch('/api/reboot-risk')).json()).risk;
+  } catch (e) {
+    console.error('reboot-risk check failed', e);   // попередження необов'язкове: не блокуємо reboot
+  }
+  const warning = risk === 'dish' ? t('reboot_risk_dish') : risk === 'router' ? t('reboot_risk_router') : '';
+  if (!confirm(warning ? `${warning}\n\n${t('confirm_reboot_starlink')}` : t('confirm_reboot_starlink'))) return;
 
   btn.disabled = true;
   hint.textContent = t('sending_reboot_cmd');

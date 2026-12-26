@@ -137,6 +137,14 @@ if [[ "$MODE" == "update" && "$CHANGED_FILES" -eq 0 ]]; then
 fi
 
 echo "==> Створюю/оновлюю Python venv та залежності"
+# Мітка УСПІШНОГО встановлення залежностей: хеш requirements.txt+constraints.txt, який пише лише
+# крок після pip (set -e: збій pip завершує скрипт ДО запису). Без неї невдале оновлення (мережа,
+# SD) лишало файли вже новими, а наступний запуск бачив REQ_CHANGED=0 і пропускав pip назавжди:
+# новий код працював би на старих пакетах. Мітки немає / хеш інший -> pip запускається знову.
+DEPS_HASH="$(cat "$PROJECT_DIR/requirements.txt" "$PROJECT_DIR/constraints.txt" | sha256sum | cut -d' ' -f1)"
+DEPS_STAMP="$PROJECT_DIR/venv/.deps-hash"
+DEPS_INSTALLED=0
+write_deps_stamp() { echo "$DEPS_HASH" | sudo -u "$RUN_USER" tee "$DEPS_STAMP" >/dev/null; }
 if [[ ! -d "$PROJECT_DIR/venv" ]]; then
   # --system-site-packages: дозволяє venv бачити системний python3-libgpiod
   # (кнопка виключення) - libgpiod не завжди чисто ставиться через pip,
@@ -144,8 +152,9 @@ if [[ ! -d "$PROJECT_DIR/venv" ]]; then
   sudo -u "$RUN_USER" python3 -m venv --system-site-packages "$PROJECT_DIR/venv"
   sudo -u "$RUN_USER" "$PROJECT_DIR/venv/bin/pip" install --upgrade pip setuptools wheel
   sudo -u "$RUN_USER" "$PROJECT_DIR/venv/bin/pip" install -r "$PROJECT_DIR/requirements.txt" -c "$PROJECT_DIR/constraints.txt"
-elif [[ "$REQ_CHANGED" -eq 1 ]]; then
-  echo "==> requirements.txt/constraints.txt змінились — оновлюю залежності"
+  write_deps_stamp
+elif [[ "$REQ_CHANGED" -eq 1 || "$(cat "$DEPS_STAMP" 2>/dev/null || true)" != "$DEPS_HASH" ]]; then
+  echo "==> requirements.txt/constraints.txt змінились (або попереднє встановлення не завершилось) — оновлюю залежності"
   # БЕЗ --upgrade: requirements.txt має ЛИШЕ точні == піни, тож install ідемпотентний і чіпає тільки
   # пакети, чий pin змінився. --upgrade оновлював УСІ пакети до найновіших версій (так випадково
   # оновився hardware-критичний adafruit-blinka 8.x->9.2.0). -c constraints.txt закріплює
@@ -153,8 +162,10 @@ elif [[ "$REQ_CHANGED" -eq 1 ]]; then
   # системні через --system-site-packages) версії задоволеними й не оновлює. Constraints пакетів не
   # додають — апаратні adafruit-* не зачіпаються.
   sudo -u "$RUN_USER" "$PROJECT_DIR/venv/bin/pip" install -r "$PROJECT_DIR/requirements.txt" -c "$PROJECT_DIR/constraints.txt"
+  write_deps_stamp
+  DEPS_INSTALLED=1
 else
-  echo "==> venv вже існує, requirements.txt/constraints.txt без змін — пропускаю pip install"
+  echo "==> venv вже існує, залежності вже встановлені (requirements.txt/constraints.txt без змін) — пропускаю pip install"
 fi
 
 # >>> root-owned-scripts
@@ -261,7 +272,7 @@ else
 fi
 
 if [[ "$MODE" == "update" ]]; then
-  if [[ "$CHANGED_FILES" -gt 0 || "$REQ_CHANGED" -eq 1 || "$UNITS_UPDATED" -eq 1 ]]; then
+  if [[ "$CHANGED_FILES" -gt 0 || "$REQ_CHANGED" -eq 1 || "$DEPS_INSTALLED" -eq 1 || "$UNITS_UPDATED" -eq 1 ]]; then
     echo "==> Виявлено зміни — перезапускаю сервіси"
     systemctl restart starlink-monitor.service
     systemctl restart starlink-webui.service

@@ -4,13 +4,14 @@
 # тест перевіряє, що SHA256 нижче збігається з фактичним файлом.
 UPSTREAM_REPO=https://github.com/sparky8512/starlink-grpc-tools
 UPSTREAM_PATH=starlink_grpc.py
-UPSTREAM_COMMIT=8f34f4cd56dc9a5a72357f6d26fab09ea1b696ab
-UPSTREAM_COMMIT_DATE=2026-03-20
-UPSTREAM_COMMIT_SUBJECT=Correct exception handling in get_sleep_config
-SHA256=80da9e7994c2b23e5d732fba04ff559f15a8fe07d68920b027501d70730dc301
+UPSTREAM_COMMIT=55c0945082c87a73bbe9721da3a313ee13be54ed
+UPSTREAM_COMMIT_DATE=2026-11-22
+UPSTREAM_COMMIT_SUBJECT=Merge pull request #143 from sparky8512/pypi-actions (реліз v1.3.1)
+SHA256=15c2e8edcc967b63a7fbcc4d2960009df1084dcbf4375d7f0de430a64d56e4ee
 LICENSE=Unlicense (суспільне надбання; https://github.com/sparky8512/starlink-grpc-tools/blob/main/LICENSE)
-RECORDED=2026-09-30
-# Файл побайтово збігається з зазначеним комітом (знайдено порівнянням sha256 з
-# усією історією файлу в upstream). На дату запису upstream мав 3 новіші коміти
-# цього файлу (2026-09-16..18, стан оновлення ПЗ: 70ce613, 075bc17, 5e12caf) -
-# свідомо не підтягнуто: наш код використовує лише ChannelContext і get_status.
+RECORDED=2026-12-13
+# Файл побайтово збігається з тегом v1.3.1 upstream (завантажено за тегом, sha256 звірено з клоном).
+# Відносно попереднього (8f34f4c, 2026-03-20): додано software_update_state/signal_quality у статус,
+# групу software update detail (get_status/status_data тепер повертає 4 елементи), виправлено
+# mean_all_ping_latency. Наш клієнт викликає лише ChannelContext і сирий get_status() (protobuf),
+# тож зміна формату status_data() його не зачіпає.

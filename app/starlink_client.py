@@ -163,6 +163,20 @@ def _grpc_module() -> Optional[types.ModuleType]:
     return starlink_grpc  # type: ignore[no-any-return]
 
 
+def _boot_info(device_info: dict[str, Any]) -> tuple[int, dict[str, int], dict[str, str]]:
+    """Лічильник завантажень, причини і слоти роутера - лише для журналу. Будь-який незвичний формат
+    дає порожні значення: інакше помилка тут позначила б увесь роутер як offline."""
+    try:
+        boot = device_info.get("boot") or {}
+        return (
+            int(device_info.get("bootcount", 0) or 0),
+            {str(k): int(v) for k, v in (boot.get("countByReason") or {}).items()},
+            {"even": str(boot.get("evenSideSoftwareVersion", "")), "odd": str(boot.get("oddSideSoftwareVersion", ""))},
+        )
+    except (AttributeError, TypeError, ValueError):
+        return 0, {}, {}
+
+
 def _dish_identity(device_info: Any) -> tuple[str, str, str]:
     """(software_version, hardware_version, id) з message DeviceInfo; None -> порожні рядки."""
     if device_info is None:
@@ -193,6 +207,32 @@ def _dish_update_fields(sw_update_stats: Any) -> tuple[str, float, bool]:
         round(progress_raw * 100, 1),
         bool(getattr(sw_update_stats, "update_requires_reboot", False)),
     )
+
+
+REBOOT_REASON_NAMES = {
+    1: "MANUAL", 2: "LOSS_OF_COMM", 3: "SWUPDATE_NOW", 4: "SWUPDATE_SCHEDULED", 5: "APP", 6: "EMC",
+    7: "FACTORY_RESET", 8: "TEST_CASE", 9: "THERMAL_POWER_CUT", 10: "CRITICAL_PROCESS_DIED", 11: "NO_RF_READY",
+    12: "POSTPONED_LOSS_OF_COMM", 13: "SWUPDATE_STATIONARY", 14: "AAP_CRASH", 15: "XP70_SACS", 16: "INE_FAILED",
+    17: "KERNEL_TAINTED", 18: "MINI2_AUTO_OFF", 19: "BATTERY_AUTO_OFF", 20: "BATTERY_LOSS_OF_EXT_POWER_AUTO_OFF",
+    21: "BATTERY_NO_BURST_AUTO_OFF", 22: "BUTTON_POWER_OFF", 23: "MCU_BUTTON_POWER_OFF", 100: "HARD_POWER_DOWN",
+    200: "ERROR_FILE_MISSING", 201: "ERROR_CRC_MISMATCH", 202: "ERROR_EDR_TIMEOUT",
+    203: "ERROR_UNSUPPORTED_VERSION", 204: "ERROR_BOOT_COUNT_MISMATCH",
+}
+
+
+def _swupdate_fields(resp: Any) -> tuple[str, bool, Optional[int]]:
+    """(причина останнього перезавантаження, оновлення готове до reboot, секунд до можливого reboot
+    або -1/None). Лише для журналу: незвичне значення не повинно робити тарілку offline."""
+    try:
+        reason = int(getattr(resp, "reboot_reason", 0) or 0)
+        wait = getattr(resp, "seconds_until_swupdate_reboot_possible", None)
+        return (
+            REBOOT_REASON_NAMES.get(reason, str(reason) if reason else ""),
+            bool(getattr(resp, "swupdate_reboot_ready", False)),
+            None if wait is None else int(wait),
+        )
+    except (TypeError, ValueError):
+        return "", False, None
 
 
 def _dish_alerts(alerts_obj: Any) -> tuple[List[str], bool]:
@@ -250,6 +290,10 @@ class DishStatus:
     online: bool
     state: str = ""
     uptime_s: int = 0
+    bootcount: int = 0      # лічильник завантажень з DeviceInfo: лише для журналу (подія boot), у БД не пишеться
+    reboot_reason: str = ""                     # ці три - теж лише для журналу
+    swupdate_reboot_ready: bool = False
+    swupdate_reboot_wait_s: Optional[int] = None
     downlink_mbps: float = 0.0
     uplink_mbps: float = 0.0
     ping_latency_ms: float = 0.0
@@ -292,6 +336,12 @@ class RouterInfo:
     # Попередження роутера (активні WifiAlerts-прапорці)
     active_alerts: List[str] = field(default_factory=list)
     update_install_pending: bool = False
+    # Лише для журналу (подія boot), у БД не пишуться: лічильник завантажень, причини завантажень
+    # (код -> кількість) і версії обох слотів прошивки ("even"/"odd").
+    router_id: str = ""
+    bootcount: int = 0
+    boot_reasons: dict[str, int] = field(default_factory=dict)
+    slots: dict[str, str] = field(default_factory=dict)
     # Список клієнтів, під'єднаних до WiFi роутера (WifiClient[])
     clients: List[dict[str, Any]] = field(default_factory=list)
 
@@ -347,6 +397,10 @@ class StarlinkClient:
                 uptime_s = int(getattr(device_state, "uptime_s", 0) or 0)
 
             software_version, hardware_version, dish_id = _dish_identity(getattr(resp, "device_info", None))
+            try:   # лише для журналу: незвичне значення не повинно робити тарілку offline
+                bootcount = int(getattr(getattr(resp, "device_info", None), "bootcount", 0) or 0)
+            except (TypeError, ValueError):
+                bootcount = 0
 
             # "стан" dish як єдиний рядок для дашборду: беремо disablement_code,
             # якщо доступний і не "OKAY" - інакше "OKAY"
@@ -358,11 +412,17 @@ class StarlinkClient:
             )
             active_alerts, update_install_pending = _dish_alerts(getattr(resp, "alerts", None))
 
+            reboot_reason, swupdate_ready, swupdate_wait = _swupdate_fields(resp)
+
             result = DishStatus(
                 timestamp=time.time(),
                 online=True,
                 state=state,
                 uptime_s=uptime_s,
+                bootcount=bootcount,
+                reboot_reason=reboot_reason,
+                swupdate_reboot_ready=swupdate_ready,
+                swupdate_reboot_wait_s=swupdate_wait,
                 downlink_mbps=round(downlink_bps / 1e6, 2),
                 uplink_mbps=round(uplink_bps / 1e6, 2),
                 ping_latency_ms=round(ping_latency, 1),
@@ -442,6 +502,7 @@ class StarlinkClient:
             update_state, update_progress_pct = _router_update_fields(wifi_status.get("softwareUpdateStats", {}))
             active_alerts, update_install_pending = _router_alerts(wifi_status.get("alerts", {}))
             clients = _router_clients(wifi_status)
+            bootcount, boot_reasons, slots = _boot_info(device_info)
 
             return RouterInfo(
                 timestamp=time.time(),
@@ -452,6 +513,10 @@ class StarlinkClient:
                 update_progress_pct=update_progress_pct,
                 active_alerts=active_alerts,
                 update_install_pending=update_install_pending,
+                router_id=str(device_info.get("id", "")),
+                bootcount=bootcount,
+                boot_reasons=boot_reasons,
+                slots=slots,
                 clients=clients,
             )
         except subprocess.TimeoutExpired:

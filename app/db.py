@@ -380,8 +380,8 @@ def insert_system_metric(m: dict[str, Any]) -> None:
 
 def set_router_status(r: dict[str, Any]) -> None:
     """Записує останній відомий стан роутера: таблиця містить рівно один рядок (id=1), історія не потрібна.
-    bootcount НАВМИСНО не заповнюється (NULL): аудит показав, що колонку ніхто не читає; розбір поля в
-    starlink_client теж прибрано. Схема без DROP COLUMN — менший ризик для наявних БД на пристроях, ніж
+    bootcount НАВМИСНО не заповнюється (NULL): колонку ніхто не читає. Лічильники завантажень роутера
+    (RouterInfo.bootcount/boot_reasons/slots) ідуть лише в події "boot" (monitor._log_boot_change). Схема без DROP COLUMN — менший ризик для наявних БД на пристроях, ніж
     її зміна.
     """
     r = _clean_row(r)
@@ -613,34 +613,46 @@ def get_all_known_devices() -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def _insert_known_devices(conn: sqlite3.Connection, devices: list[dict[str, Any]]) -> int:
+    added = 0
+    for d in devices:
+        if "dish_id" not in d:
+            continue
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO known_devices
+               (dish_id, first_seen_ts, last_seen_ts, dish_hardware_version,
+                dish_software_version, dish_software_updated_ts,
+                router_hardware_version, router_software_version,
+                router_software_updated_ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                d["dish_id"], d.get("first_seen_ts"), d.get("last_seen_ts"),
+                d.get("dish_hardware_version"), d.get("dish_software_version"),
+                d.get("dish_software_updated_ts"), d.get("router_hardware_version"),
+                d.get("router_software_version"), d.get("router_software_updated_ts"),
+            ),
+        )
+        if cursor.rowcount > 0:
+            added += 1
+    return added
+
+
 def merge_known_devices(devices: list[dict[str, Any]]) -> int:
     """Відновлення known_devices з backup НЕ перезаписує dish_id, що вже є в цільовій БД (INSERT OR
     IGNORE), навіть якщо дані в backup виглядають новішими: локальна БД працюючого watchdog
     авторитетніша за статичний знімок з невідомого моменту (як і для target-версій — не перезаписувати
     потенційно свіжіший стан старішим). Повертає кількість РЕАЛЬНО доданих dish_id.
     """
-    added = 0
     with get_conn(durable=True) as conn:
-        for d in devices:
-            if "dish_id" not in d:
-                continue
-            cursor = conn.execute(
-                """INSERT OR IGNORE INTO known_devices
-                   (dish_id, first_seen_ts, last_seen_ts, dish_hardware_version,
-                    dish_software_version, dish_software_updated_ts,
-                    router_hardware_version, router_software_version,
-                    router_software_updated_ts)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    d["dish_id"], d.get("first_seen_ts"), d.get("last_seen_ts"),
-                    d.get("dish_hardware_version"), d.get("dish_software_version"),
-                    d.get("dish_software_updated_ts"), d.get("router_hardware_version"),
-                    d.get("router_software_version"), d.get("router_software_updated_ts"),
-                ),
-            )
-            if cursor.rowcount > 0:
-                added += 1
-    return added
+        return _insert_known_devices(conn, devices)
+
+
+def apply_restore(settings: dict[str, str], devices: list[dict[str, Any]]) -> int:
+    """Відновлення з backup ОДНІЄЮ транзакцією: усі налаштування й історія пристроїв або застосовуються
+    разом, або (при винятку) не змінюється нічого. Повертає кількість доданих пристроїв."""
+    with get_conn(durable=True) as conn:
+        _write_settings(conn, settings)
+        return _insert_known_devices(conn, devices)
 
 
 def parse_version_list(raw: Optional[str]) -> list[str]:
@@ -715,14 +727,25 @@ def claim_setting(key: str, value: str) -> bool:
         return True
 
 
-def set_setting(key: str, value: str) -> None:
-    key, value = _clean_text(key), _clean_text(value)
-    with get_conn(durable=True) as conn:
+def _write_settings(conn: sqlite3.Connection, items: dict[str, str]) -> None:
+    for key, value in items.items():
         conn.execute(
             """INSERT INTO settings (key, value) VALUES (?, ?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-            (key, value),
+            (_clean_text(key), _clean_text(value)),
         )
+
+
+def set_setting(key: str, value: str) -> None:
+    set_settings({key: value})
+
+
+def set_settings(items: dict[str, str]) -> None:
+    """Кілька налаштувань однією транзакцією (все або нічого)."""
+    if not items:
+        return
+    with get_conn(durable=True) as conn:
+        _write_settings(conn, items)
 
 
 def get_auto_reboot_enabled() -> bool:

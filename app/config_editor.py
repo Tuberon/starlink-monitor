@@ -42,6 +42,8 @@ EDITABLE_PARAMS = [
     {"key": "STARLINK_MAX_FAILURES", "type": "int", "default": "6", "label": "param_max_failures", "category": "reliability"},
     {"key": "STARLINK_MIN_REBOOT_INTERVAL", "type": "int", "default": "180", "label": "param_min_reboot_interval", "category": "reliability"},
     {"key": "STARLINK_AUTO_REBOOT_ON_UPDATE", "type": "bool", "default": "1", "label": "param_auto_reboot_on_update", "category": "reliability"},
+    {"key": "STARLINK_UPDATE_REBOOT_MIN_UPTIME", "type": "int", "default": "1320", "label": "param_update_reboot_min_uptime", "category": "reliability"},
+    {"key": "STARLINK_ROUTER_STUCK_REBOOT_UPTIME", "type": "int", "default": "1500", "label": "param_router_stuck_reboot_uptime", "category": "reliability"},
     {"key": "STARLINK_MAX_LOGGED_FAILURES", "type": "int", "default": "15", "label": "param_max_logged_failures", "category": "reliability"},
     {"key": "STARLINK_REBOOT_SPAM_THRESHOLD", "type": "int", "default": "3", "label": "param_reboot_spam_threshold", "category": "reliability"},
     {"key": "STARLINK_REBOOT_SPAM_WINDOW_SEC", "type": "int", "default": "1800", "label": "param_reboot_spam_window", "category": "reliability"},
@@ -118,6 +120,8 @@ LIMITS: dict[str, tuple[float, float]] = {
     "STARLINK_TELEGRAM_BACKUP_INTERVAL_HOURS": (1, 8760),
     "STARLINK_MAX_FAILURES": (1, 1000),
     "STARLINK_MIN_REBOOT_INTERVAL": (30, 86400),
+    "STARLINK_UPDATE_REBOOT_MIN_UPTIME": (0, 86400),       # 0 = без перевірки
+    "STARLINK_ROUTER_STUCK_REBOOT_UPTIME": (0, 86400),     # 0 = вимкнено
     "STARLINK_MAX_LOGGED_FAILURES": (0, 10000),
     "STARLINK_REBOOT_SPAM_THRESHOLD": (1, 100),
     "STARLINK_REBOOT_SPAM_WINDOW_SEC": (60, 86400),
@@ -266,14 +270,12 @@ def read_current_values() -> list[dict[str, Any]]:
     return result
 
 
-def save_values(values: dict[str, str]) -> tuple[bool, str]:
-    """values: {ENV_KEY: raw_value_str}. Валідує всі значення, потім
-    перезаписує env-файл: рядки з відомих EDITABLE_PARAMS замінюються/
-    додаються, довільний інший вміст файлу (коментарі, невідомі
-    змінні) зберігається без змін."""
+def validate_values(values: dict[str, str]) -> tuple[dict[str, Optional[str]], list[str]]:
+    """Чиста перевірка (без запису): ({ENV_KEY: значення | None=прибрати}, [помилки]). Невідомі ключі
+    ігноруються. Окремо від save_values, щоб restore міг перевірити ВСЕ до першого запису."""
     known_keys = {p["key"] for p in EDITABLE_PARAMS}
     errors = []
-    validated = {}
+    validated: dict[str, Optional[str]] = {}
     for key, raw_value in values.items():
         if key not in known_keys:
             continue
@@ -286,10 +288,12 @@ def save_values(values: dict[str, str]) -> tuple[bool, str]:
             errors.append(f"{i18n.t(param['label'])}: {value_or_err}")
         else:
             validated[key] = value_or_err  # None означає "прибрати з файлу"
+    return validated, errors
 
-    if errors:
-        return False, "; ".join(errors)
 
+def write_validated(validated: dict[str, Optional[str]]) -> tuple[bool, str]:
+    """Перезаписує env-файл вже перевіреними значеннями: рядки з відомих EDITABLE_PARAMS замінюються/
+    додаються, довільний інший вміст файлу (коментарі, невідомі змінні) зберігається без змін."""
     try:
         existing_lines = []
         if os.path.exists(ENV_FILE_PATH):
@@ -319,3 +323,11 @@ def save_values(values: dict[str, str]) -> tuple[bool, str]:
     except OSError as e:
         logger.warning("Не вдалося записати %s: %s", ENV_FILE_PATH, e)
         return False, str(e)
+
+
+def save_values(values: dict[str, str]) -> tuple[bool, str]:
+    """values: {ENV_KEY: raw_value_str}. Валідує всі значення, потім перезаписує env-файл."""
+    validated, errors = validate_values(values)
+    if errors:
+        return False, "; ".join(errors)
+    return write_validated(validated)

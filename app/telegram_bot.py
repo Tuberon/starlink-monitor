@@ -322,6 +322,11 @@ class TelegramBot:
 
         self._pending_reboot_confirm[chat_id] = time.time()
         text = i18n.t("tg_reboot_confirm_prompt")
+        risk = db.get_setting(services.REBOOT_RISK_KEY)
+        if risk == "dish":
+            text = f"{i18n.t('reboot_risk_dish')}\n\n{text}"
+        elif risk == "router":
+            text = f"{i18n.t('reboot_risk_router')}\n\n{text}"
         _api_call(
             "sendMessage",
             token,

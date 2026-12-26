@@ -69,8 +69,8 @@ Telegram); усунення потребує відновлення файлу �
 завантажується при старті).
 
 **Походження й оновлення.** `app/vendor/PROVENANCE` фіксує upstream-коміт
-(зараз `8f34f4cd…`, 2026-03-20; знайдено порівнянням sha256 з усією історією
-файлу — збіг побайтовий), дату, sha256 і ліцензію (Unlicense); тест звіряє
+(зараз `55c09450…`, 2026-11-22, тег v1.3.1),
+дату, sha256 і ліцензію (Unlicense); тест звіряє
 sha256 із файлом. `scripts/fetch_starlink_grpc.sh` тепер: завантаження у
 тимчасовий файл → перевірки (розмір ≥ 20 КБ, синтаксис Python, наявність
 `ChannelContext` і `get_status` — те, що використовує наш клієнт) →
@@ -94,10 +94,24 @@ requirements.txt -c constraints.txt` і вважає залежності змі
 1. **Watchdog**: dish не відповідає N опитувань поспіль
 2. **Update-ready dish**: `update_state == "REBOOT_REQUIRED"`
 3. **Update-ready router**: `update_state == "REBOOT_PENDING"`
+4. **Застряглий роутер** (`_maybe_reboot_for_stuck_router`): `GETTING_TARGET_VERSION_FAILED` безперервно ≥5 хв,
+   аптайм тарілки ≥ `ROUTER_STUCK_REBOOT_UPTIME_SEC` (1500с, 0 — вимкнено), прошивка роутера застаріла
+   (`services.router_firmware_outdated`), тарілка нічого не завантажує, слоти й прошивка тарілки підтверджені
 
-Усі три через `db.get_auto_reboot_enabled()` (runtime, перемикається
+Усі чотири через `db.get_auto_reboot_enabled()` (runtime, перемикається
 з веб-інтерфейсу без перезапуску сервісу) і захищені
 `MIN_REBOOT_INTERVAL_SEC` (180с) від reboot-loop.
+
+Два «оновлювальні» reboot (2, 3) додатково чекають `UPDATE_REBOOT_MIN_UPTIME_SEC` (1320с) аптайму
+тарілки (`Watchdog.dish_uptime_s`; невідомий аптайм не блокує): інакше наступний reboot відкочує
+щойно встановлену прошивку (двослотове пробне завантаження). Поріг діє лише в завантаженні, де тарілка
+перейшла на новішу версію (`_dish_fresh_boot`, старт завантаження за `time.monotonic()`), або яке
+почалось до старту монітора (зміну могли не побачити); в інших завантаженнях reboot одразу.
+Монітор також пише `reboot_risk` у settings («dish»/«router»/""): ручний reboot (веб, Telegram /reboot)
+показує попередження перед підтвердженням, не блокуючи.
+Також вони чекають, поки роутер підтвердить нову прошивку: він працює з новішого слота, а другий слот
+ще старий (`Watchdog.router_slots`, події `boot`), або слоти ще невідомі — після збігу слотів reboot дозволено; запобіжник —
+`ROUTER_CONFIRM_MAX_WAIT_SEC` (2700с аптайму тарілки).
 
 `Watchdog.first_failure_ts` відслідковує тривалість безперервної
 недоступності dish. Якщо вона перевищує `NOTIFICATIONS_MUTE_AFTER_SEC`
@@ -154,7 +168,7 @@ eth0 і чекають повний timeout). Роутер
 | `starlink-shutdown-button.service` | Слухає GPIO-кнопку виключення | БЕЗ `NoNewPrivileges` (sudo poweroff), `Restart=on-failure` (не `always` — чистий вихід при вимкненій кнопці не збій) |
 | `starlink-grpc-fetch.service` | Опційне ручне оновлення vendored `starlink_grpc.py` до найновішої upstream-версії — НЕ enabled/started автоматично (файл vendored, `app/vendor/`) | — |
 | `starlink-wan-failover.service`/`.timer` | Періодична (кожні ~30с) перевірка інтернету через wlan0, коригування route-metric | root-сервіс; `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW` — навіть root тут без решти системних можливостей |
-| `starlink-monitor-healthcheck.service`/`.timer` | Раз/хв опитує `/healthz`, force-restart `starlink-monitor.service` при не-200 (deadlock/livelock, не crash — `Restart=always` цього не бачить) | root-сервіс (потрібен для `systemctl restart` іншого юніта); `NoNewPrivileges=true`, `ProtectSystem=strict` |
+| `starlink-monitor-healthcheck.service`/`.timer` | Раз/хв опитує `/healthz`, force-restart `starlink-monitor.service` на 503 (deadlock/livelock, не crash — `Restart=always` цього не бачить) | root-сервіс (потрібен для `systemctl restart` іншого юніта); `NoNewPrivileges=true`, `ProtectSystem=strict` |
 | `starlink-display.service` | Фізичний TFT-дисплей (ST7789, SPI), вимкнено за замовчуванням | `SupplementaryGroups=gpio spi`; БЕЗ `NoNewPrivileges` (кнопка виключення обробляється тут же, потребує `sudo poweroff` — реальний баг був знайдений і виправлений: старий коментар помилково лишав `NoNewPrivileges=true` вже після того, як обробку кнопки перенесли сюди) |
 
 `ProtectSystem=strict` на всіх — файлова система read-only, крім явно
@@ -236,14 +250,9 @@ UPDATE): значення `NULL` для нових рядків, старі ря
 
 `Watchdog._log_alerts_change()` журналює появу/зникнення кожного dish-
 alert'а окремою подією в БД (`dish_alert`/`dish_alert_resolved`).
-Виняток: `obstruction_map_reset` при ЗНИКНЕННІ (`resolved`) навмисно
-пропускається повністю — Starlink періодично скидає карту перешкод
-сам по собі як частину нормальної роботи (не аварійна подія), тому
-"Попередження знято: карта перешкод скинута" не журналюється взагалі.
-Точковий фільтр лише для цього одного alert'а й лише для `resolved`-
-напрямку — при появі (`appeared`) той самий alert усе ще журналюється
-й потрапляє в Telegram (не в `MUTED_DISH_ALERTS`), лише завершення
-цього конкретного, нормального циклу не варте окремого запису.
+`obstruction_map_reset` сюди не доходить: його відсіює
+`starlink_client.IGNORED_DISH_ALERTS`, тож він не журналюється й не
+надсилається в Telegram.
 
 **"🟢 Dish Watch запущено (Raspberry Pi перезавантажено)"** —
 `monitor.pi_just_booted()` (чиста, тестована функція, порівнює
@@ -337,7 +346,7 @@ tuple параметрів INSERT, використовується і `insert_m
 **`services.build_backup_dict()`** — спільна для `webapp.py api_settings_backup()` (ручний, веб-кнопка) і `perform_auto_backup()`
 (автоматичний, періодичний з `run_forever()`) — уникає дублювання.
 `db.BACKUP_FORMAT_VERSION` (не `webapp.py`) — доступна з `monitor.py`
-без циклічного імпорту (`webapp.py` вже імпортує `monitor`).
+без імпорту веб-шару.
 `perform_auto_backup()` пише JSON у `AUTO_BACKUP_DIR` (дефолт поруч
 з `DB_PATH`, обчислюваний — тому поза UI-редактором, той самий клас,
 що `DB_PATH`), ротація залишає `AUTO_BACKUP_KEEP_COUNT` (дефолт 4)
@@ -445,9 +454,13 @@ dish/router_target_version, історія відомих Starlink-пристр�
 (`known_devices` — dish_id, версії ПЗ/апаратні, часові мітки),
 `env_params` — лише перевизначені параметри app/config.py) —
 завантажується браузером як файл. `POST /api/settings-restore`
-приймає той самий формат і застосовує лише відомі поля (env_params
-через `config_editor.save_values()`, застосовується після рестарту
-сервісів). `known_devices` через `db.merge_known_devices()` — НЕ
+приймає той самий формат і застосовує лише відомі поля. ВСЕ АБО НІЧОГО:
+спочатку перевіряються всі поля (типи; env_params через
+`config_editor.validate_values()`), некоректне — 400/відхилення без
+змін; потім env-файл одним атомарним записом
+(`config_editor.write_validated()`, застосовується після рестарту
+сервісів) і решта (Telegram, auto-reboot, версії, пристрої) однією
+транзакцією `db.apply_restore()`. `known_devices` — НЕ
 перезаписує dish_id, що вже є в цільовій БД (INSERT OR IGNORE):
 локальна БД реально працюючого watchdog'а вважається авторитетнішою
 за статичний backup-знімок з невідомо якого моменту в минулому.
@@ -626,6 +639,7 @@ curl і скрипти без цих заголовків працюють як 
 | POST | `/api/check-updates` | ручна перевірка стану оновлень (`services.check_updates_now()`) |
 | POST | `/api/telegram-test` | перевірка токена й доступності бота |
 | POST | `/api/send-backup-telegram` | надіслати останній створений backup у Telegram |
+| GET | `/api/reboot-risk` | чи відкотить ручний reboot зараз непідтверджену прошивку (`dish`/`router`/"") |
 | POST | `/api/reboot-dish` | перезавантажити тарілку (з підтвердженням) |
 | POST | `/api/env-config-restart` | перезапустити `starlink-monitor.service`, потім `starlink-webui.service` (з підтвердженням) |
 | POST | `/api/system-reboot` | перезавантажити Raspberry Pi (з підтвердженням) |
@@ -867,7 +881,8 @@ metrics в одному циклі) скасовують попередній т
 ## /healthz та PWA
 
 `GET /healthz` — читає `db.get_latest_metric()["ts"]`, порівнює з
-`config.POLL_INTERVAL_SEC * 3`; `503` якщо watchdog не оновлював
+`config.POLL_INTERVAL_SEC * 3 +
+DISH_METRICS_BATCH_INTERVAL_SEC`; `503` якщо watchdog не оновлював
 метрики довше цього порогу (сервіс завис/впав, хоч webui й далі
 відповідає). Не пише подій у журнал — придатний для частого
 зовнішнього опитування.
@@ -926,7 +941,7 @@ CSS custom properties в `static/style.css` — та сама семантика
 
 ## /stats — повна статистика
 
-Головна сторінка показує лише 5 останніх подій журналу.
+Головна сторінка показує лише 10 останніх подій журналу.
 `/stats` (`templates/stats.html`, `static/stats.js`) — повний журнал
 подій (`limit=300`), без інших елементів дашборду. "Очистити" на
 обох сторінках — лише локально в браузері (`eventsClearedLocally`
@@ -940,7 +955,7 @@ CSS custom properties в `static/style.css` — та сама семантика
 днем, вставляючи `.log-date-header` при зміні дня ("Сьогодні"/"Вчора",
 далі повна дата); `dateKey` — за локальним часовим поясом браузера
 (`Date.getFullYear/Month/Date()`, не `ts/86400`), щоб межа групи
-збігалась із тим, що бачить користувач. Головна сторінка (5 подій)
+збігалась із тим, що бачить користувач. Головна сторінка (10 подій)
 групування не має — компактний віджет.
 
 ## Системний WAN-failover (scripts/wan_failover_check.sh)
@@ -990,7 +1005,7 @@ nmcli-підхід, якщо він був демотований на моме�
 systemd цього не бачить. `starlink-monitor-healthcheck.timer`
 (раз/хв) опитує вже наявний `GET /healthz` (окремий процес
 `starlink-webui.service`, незалежний від можливого зависання
-watchdog-потоку) — якщо відповідь не `200`, примусовий `systemctl
+watchdog-потоку) — якщо відповідь `503`, примусовий `systemctl
 restart starlink-monitor.service`. `OnBootSec=90` — довше за перший
 цикл опитування, щоб уникнути хибного restart одразу після
 завантаження ("no data yet" у `/healthz` саме по собі не є

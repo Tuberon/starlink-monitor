@@ -837,3 +837,16 @@ def test_dish_timeout_setting_reaches_the_vendored_grpc_module(monkeypatch):
     finally:
         if module is not None:
             module.REQUEST_TIMEOUT = 10        # vendored-модуль спільний для всього процесу тестів
+
+
+# ---- reboot_reason / swupdate_reboot_* (лише для журналу) ----
+
+def test_update_diagnostic_fields_are_parsed(client_with_resp):
+    s = client_with_resp(make_resp(reboot_reason=3, swupdate_reboot_ready=True,
+                                   seconds_until_swupdate_reboot_possible=42))
+    assert (s.reboot_reason, s.swupdate_reboot_ready, s.swupdate_reboot_wait_s) == ("SWUPDATE_NOW", True, 42)
+
+
+def test_bad_update_diagnostic_fields_keep_dish_online(client_with_resp):
+    s = client_with_resp(make_resp(reboot_reason="junk"))
+    assert s.online and s.reboot_reason == ""

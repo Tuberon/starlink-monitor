@@ -1,8 +1,8 @@
 # Індекс проєкту
 
 Навігатор по файлах Starlink Monitor. Детальний технічний опис —
-[`architecture.md`](architecture.md); історія рішень і виправлених
-багів — [`decisions-log.md`](decisions-log.md); загальний
+[`architecture.md`](architecture.md); рішення
+та їхні причини — [`decisions-log.md`](decisions-log.md); загальний
 опис/встановлення — [`../README.md`](../README.md).
 
 ## Корінь
@@ -90,7 +90,7 @@
 | `fetch_starlink_grpc.sh` | Опційне оновлення vendored `starlink_grpc.py`: тимчасовий файл → перевірки (розмір, синтаксис, ChannelContext/get_status) → `.prev` → атомарна заміна; `--commit=<sha>`; пише `PROVENANCE` |
 | `audit_deps.sh` | Аудит вразливостей закріплених залежностей (`pip-audit` по requirements.txt + constraints.txt) |
 | `wan_failover_check.sh` | Перевірка інтернету через wlan0, коригування route-metric |
-| `watchdog_healthcheck.sh` | Перевірка `/healthz`, force-restart при не-200 |
+| `watchdog_healthcheck.sh` | Перевірка `/healthz`, force-restart на 503 |
 
 ## `tests/` — pytest
 
@@ -99,8 +99,8 @@
 | `conftest.py` | Спільні fixtures: autouse-ізоляція робочих шляхів Pi (env, бекапи, БД за замовчуванням → tmp) для КОЖНОГО тесту; `db_path` (ізольована БД), `watchdog` (Watchdog з mock `_notify`, `router_reachable=True`) |
 | `test_monitor.py` | Reboot-спам, дедублікація target-версій, update-state/alerts (dish+router), auto-reboot логіка |
 | `test_monitor_run_forever.py` | Головний watchdog-цикл: усі періодичні таймери, стійкість до збою запису в БД, РЕАЛЬНИЙ обробник SIGTERM, пауза при поганому інтервалі, фонова відправка |
-| `test_webapp.py` | Компаратор версій прошивки, `/api/target-versions`; основні status-endpoints, `/healthz` except-гілки, `/api/telegram-test` |
-| `test_dependencies.py` | Піни requirements/constraints (точні, без дублів, без adafruit), версії urllib3/idna не нижче виправлених, install.sh передає `-c constraints.txt`, логіка `REQ_CHANGED` (СПРАВЖНІЙ фрагмент скрипту у 4 сценаріях) |
+| `test_webapp.py` | Restore «все або нічого» (типи полів, збій БД/env-файла нічого не змінює), компаратор версій прошивки, `/api/target-versions`; основні status-endpoints, `/healthz` except-гілки, `/api/telegram-test` |
+| `test_dependencies.py` | Піни requirements/constraints (точні, без дублів, без adafruit), версії urllib3/idna не нижче виправлених, install.sh передає `-c constraints.txt`, логіка `REQ_CHANGED` (СПРАВЖНІЙ фрагмент скрипту у 4 сценаріях), мітка `venv/.deps-hash` (СПРАВЖНІЙ блок скрипту, pip-заглушка): без pip при збігу, повтор при відсутній/застарілій мітці, невдалий pip не пише мітку й наступний запуск його повторює |
 | `test_vendor_fetch.py` | `PROVENANCE` збігається з файлом побайтово; `fetch_starlink_grpc.sh` проти ЛОКАЛЬНОГО сервера: успіх, обірване/замале/без контракту завантаження відхиляється без зміни робочого файлу й без залишків, `.prev`, `--commit`, стрічка недоступна |
 | `test_docs.py` | Документація ↔ код: код-спани не розірвані, `модуль.функція()` існує, файли/змінні/тести з README існують, команди Telegram і таблиця модулів збігаються з кодом, зміст і дерево README = заголовки й корінь, паритет двох README по розділах, твердження про безпеку звірені з install.sh/юнітами/конфігом |
 | `test_services.py` | Сервісна логіка (app/services.py) через фікстуру `sink` без Watchdog: target-версії, напрямок зміни прошивки, бекапи, цілісність БД (переклад коду причини), ідентифікатори компонентів |
@@ -129,6 +129,5 @@
 | Файл | Опис |
 |---|---|
 | `architecture.md` | Детальний технічний опис усіх компонентів |
-| `decisions-log.md` | Історичний журнал рішень і виправлених багів |
-| `plan.md` | Початковий план проєкту |
+| `decisions-log.md` | Чинні рішення та їхні причини, пастки, технічний борг |
 | `index.md` | Цей файл |

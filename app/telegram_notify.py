@@ -187,17 +187,28 @@ def get_telegram_config() -> tuple[str, list[str], bool]:
     return token, chat_ids, enabled
 
 
+def telegram_config_settings(
+    token: Optional[str] = None,
+    chat_ids: Optional[list[str]] = None,
+    enabled: Optional[bool] = None,
+) -> dict[str, str]:
+    """Значення налаштувань Telegram для запису в БД (лише передані поля)."""
+    items: dict[str, str] = {}
+    if token is not None:
+        items["telegram_bot_token"] = token.strip()
+    if chat_ids is not None:
+        items["telegram_chat_ids"] = ",".join(str(c).strip() for c in chat_ids if str(c).strip())
+    if enabled is not None:
+        items["telegram_enabled"] = "1" if enabled else "0"
+    return items
+
+
 def set_telegram_config(
     token: Optional[str] = None,
     chat_ids: Optional[list[str]] = None,
     enabled: Optional[bool] = None,
 ) -> None:
-    if token is not None:
-        db.set_setting("telegram_bot_token", token.strip())
-    if chat_ids is not None:
-        db.set_setting("telegram_chat_ids", ",".join(str(c).strip() for c in chat_ids if str(c).strip()))
-    if enabled is not None:
-        db.set_setting("telegram_enabled", "1" if enabled else "0")
+    db.set_settings(telegram_config_settings(token, chat_ids, enabled))      # одна транзакція
 
 
 def _send_to_all_chats(chat_ids: list[str], method_label: str, make_request: Callable[[str], requests.Response]) -> tuple[bool, str]:

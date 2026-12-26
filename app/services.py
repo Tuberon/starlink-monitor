@@ -67,6 +67,24 @@ def check_target_version_reached(
     notify_fn(i18n.t("tg_target_reached", component=component_text(component, COMPONENT_NAME), version=current_version))
 
 
+# settings: "dish"/"router" - ручний reboot зараз відкотив би непідтверджену прошивку, "" - безпечно
+# (пише монітор, читають webui і Telegram-бот для попередження перед підтвердженням).
+REBOOT_RISK_KEY = "reboot_risk"
+
+# settings-прапорець "1": роутер ще не підтвердив нову прошивку (пише монітор, читає й webui - окремий процес).
+ROUTER_SLOTS_PENDING_KEY = "router_slots_pending"
+
+
+def router_firmware_unconfirmed(running: str, slots: dict[str, str]) -> bool:
+    """Роутер працює з НОВІШОГО слота, а другий слот ще старий: пробне завантаження не підтверджене
+    (підтвердження = нова версія скопійована в обидва слоти). Reboot чи вимкнення живлення зараз, за
+    спостереженнями, повертає старий слот. Невідомі/неповні слоти - False (не блокуємо)."""
+    even, odd = slots.get("even", ""), slots.get("odd", "")
+    if not (even and odd and even != odd and running in (even, odd)):
+        return False
+    return db.is_older_version(odd if running == even else even, running)
+
+
 def check_both_targets_reached(last_known_dish_id: Optional[str], notify_fn: Callable[[str], None]) -> None:
     """Комбіноване підтвердження поверх per-component сповіщень: коли ОБИДВІ очікувані версії (dish і
     router) одночасно збігаються зі встановленими — одне повідомлення про завершення всієї процедури
@@ -89,6 +107,8 @@ def check_both_targets_reached(last_known_dish_id: Optional[str], notify_fn: Cal
     if not version_in_target_list(dish_current, dish_target) or \
             not version_in_target_list(router_current, router_target):
         return
+    if db.get_setting(ROUTER_SLOTS_PENDING_KEY) == "1":
+        return   # сповістимо, коли роутер підтвердить прошивку: це сигнал "можна знімати"
 
     combo_key = f"{last_known_dish_id}|{dish_current}|{dish_target}|{router_current}|{router_target}"
     if not db.claim_setting("both_targets_notified", combo_key):
@@ -110,16 +130,26 @@ def format_firmware_change_message(component: str, old_version: str, new_version
     return i18n.t("tg_firmware_changed", component=component_text(component, COMPONENT_NAME), old=old_version, new=new_version)
 
 
-def upsert_dish_and_notify(status: DishStatus, notify_fn: Callable[[str], None]) -> None:
+def _log_firmware_change(component: str, dish_id: str, old: str, new: str) -> None:
+    """Подія в журнал про кожну зміну версії (і відкат теж, без Telegram): за dish_id видно, це справді
+    відкат тієї самої одиниці чи просто інша тарілка/роутер."""
+    key = "ev_firmware_rollback" if db.is_older_version(new, old) else "ev_firmware_update"
+    db.insert_event("firmware_change", i18n.t(key, component=component_text(component, COMPONENT_NAME), old=old, new=new, dish_id=dish_id))
+
+
+def upsert_dish_and_notify(status: DishStatus, notify_fn: Callable[[str], None]) -> bool:
     """Записує/оновлює відому версію dish у known_devices, сповіщає при РЕАЛЬНІЙ зміні ("🔄 оновлена"/"⏪
     відкочена", див. format_firmware_change_message) і перевіряє target-версію. Module-level: спільна
     логіка для watchdog-циклу (poll_once) і кнопки "Перевірити оновлення" (webapp.py api_check_updates)
     — без цього ручна перевірка мовчки не надсилала сповіщень, навіть коли версія збігалась із target.
+    Повертає True, якщо тарілка щойно перейшла на НОВІШУ версію (монітор: пробне завантаження прошивки).
     """
     if not status.online:
-        return
+        return False
     real_change, old_version = db.upsert_known_device_dish(status.dish_id, status.hardware_version, status.software_version)
+    updated = bool(real_change and old_version and not db.is_older_version(status.software_version, old_version))
     if real_change and old_version:
+        _log_firmware_change("dish", status.dish_id, old_version, status.software_version)
         msg = format_firmware_change_message("dish", old_version, status.software_version)
         if msg:
             notify_fn(msg)
@@ -127,6 +157,7 @@ def upsert_dish_and_notify(status: DishStatus, notify_fn: Callable[[str], None])
         "dish", status.software_version, "dish_target_version", "dish_target_notified", status.dish_id, notify_fn
     )
     check_both_targets_reached(status.dish_id, notify_fn)
+    return updated
 
 
 def upsert_router_and_notify(info: RouterInfo, dish_id: Optional[str], notify_fn: Callable[[str], None]) -> None:
@@ -138,13 +169,28 @@ def upsert_router_and_notify(info: RouterInfo, dish_id: Optional[str], notify_fn
     if dish_id:
         real_change, old_version = db.upsert_known_device_router(dish_id, info.hardware_version, info.software_version)
         if real_change and old_version:
+            _log_firmware_change("router", dish_id, old_version, info.software_version)
             msg = format_firmware_change_message("router", old_version, info.software_version)
             if msg:
                 notify_fn(msg)
-    check_target_version_reached(
-        "router", info.software_version, "router_target_version", "router_target_notified", dish_id, notify_fn
-    )
+    pending = router_firmware_unconfirmed(info.software_version, info.slots)
+    db.claim_setting(ROUTER_SLOTS_PENDING_KEY, "1" if pending else "")   # пише лише при зміні
+    if not pending:
+        check_target_version_reached(
+            "router", info.software_version, "router_target_version", "router_target_notified", dish_id, notify_fn
+        )
     check_both_targets_reached(dish_id, notify_fn)
+
+
+def router_firmware_outdated(running: str) -> bool:
+    """Чи роутер ще чекає оновлення: старіший за найстарішу з target-версій, а якщо їх не задано - за
+    найновішу версію роутера серед відомих пристроїв."""
+    versions = db.parse_version_list(db.get_setting("router_target_version"))
+    if versions:
+        baseline = min(versions, key=db.version_key)
+    else:
+        baseline = max((d["router_software_version"] or "" for d in db.get_all_known_devices()), key=db.version_key, default="")
+    return bool(running and baseline) and db.is_older_version(running, baseline)
 
 
 def build_backup_dict() -> dict[str, Any]:
@@ -281,18 +327,11 @@ def check_updates_now(client: StarlinkClient, notify_fn: Callable[[str], None]) 
     router_info = client.get_router_info()
     db.set_router_status(router_info.to_dict())
 
-    # dish_id для router - якщо dish зараз online, беремо ЙОГО
-    # (найсвіжіше джерело правди); інакше падаємо на останній відомий
-    # з known_devices (dish міг бути offline саме в момент цієї
-    # ручної перевірки, поки router усе ще відповідає - той самий
-    # фізичний Mini).
-    dish_id_for_router: Optional[str] = dish_status.dish_id
-    if not dish_id_for_router:
-        known = db.get_all_known_devices()
-        dish_id_for_router = known[0]["dish_id"] if known else None
-
+    # dish_id для router - лише від тарілки, що відповіла зараз. Без підстановки останнього з
+    # known_devices: на станції оновлення Starlink міняють, і роутер нового записався б на попередню
+    # тарілку (те саме правило, що Watchdog.last_known_dish_id).
     upsert_dish_and_notify(dish_status, notify_fn)
-    upsert_router_and_notify(router_info, dish_id_for_router, notify_fn)
+    upsert_router_and_notify(router_info, dish_status.dish_id or None, notify_fn)
 
     db.insert_event(
         "manual_update_check",

@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
@@ -304,14 +305,29 @@ def api_router_status() -> ResponseReturnValue:
     return jsonify({"latest": db.get_router_status()})
 
 
+@app.route("/api/reboot-risk")
+def api_reboot_risk() -> ResponseReturnValue:
+    """"dish"/"router", якщо ручний reboot зараз відкотить непідтверджену прошивку (оцінює монітор), інакше ""."""
+    return jsonify({"risk": db.get_setting(services.REBOOT_RISK_KEY) or ""})
+
+
+# Один потік: порядок повідомлень зберігається, а відповідь браузеру не чекає на мережу (без інтернету
+# таймаути й повтори тривають десятки секунд).
+_notifier = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tg-web")
+
+
+def _notify_async(text: str) -> None:
+    _notifier.submit(telegram_notify.send_message, text)
+
+
 @app.route("/api/reboot-dish", methods=["POST"])
 def api_reboot_dish() -> ResponseReturnValue:
     ok, msg = client.reboot_dish()
     db.insert_event("dish_reboot", f"Ручний reboot через веб-інтерфейс: {msg}", success=ok)
     if ok:
-        telegram_notify.send_message(i18n.t("tg_manual_dish_reboot"))
+        _notify_async(i18n.t("tg_manual_dish_reboot"))
     else:
-        telegram_notify.send_message(i18n.t("tg_manual_dish_reboot_failed", msg=msg))
+        _notify_async(i18n.t("tg_manual_dish_reboot_failed", msg=msg))
     return jsonify({"success": ok, "message": msg})
 
 
@@ -319,10 +335,7 @@ def api_reboot_dish() -> ResponseReturnValue:
 def api_check_updates() -> ResponseReturnValue:
     """Ручна перевірка стану оновлень - див. services.check_updates_now()
     для повної логіки (спільна з /checkupdates у telegram_bot.py)."""
-    def notify(text: str) -> None:
-        telegram_notify.send_message(text)
-
-    dish_status, router_info = services.check_updates_now(client, notify)
+    dish_status, router_info = services.check_updates_now(client, _notify_async)
 
     return jsonify({
         "success": True,
@@ -579,48 +592,67 @@ def api_settings_restore() -> ResponseReturnValue:
     env_params (параметри app/config.py) записуються в env-файл так само,
     як через панель "Параметри моніторингу" - застосовуються лише після
     перезапуску сервісів (окрема кнопка на дашборді, тут не робимо цього
-    автоматично, бо restore може виконуватись без наміру одразу рестартити)."""
+    автоматично, бо restore може виконуватись без наміру одразу рестартити).
+
+    ВСЕ АБО НІЧОГО: спочатку перевіряються ВСІ поля (типи й значення env-параметрів), і лише тоді йде
+    запис - env-файл одним атомарним записом, решта однією транзакцією SQLite. Некоректне поле
+    відхиляє весь restore, нічого не змінюючи."""
     payload = _json_body()
     if "format_version" not in payload:
         return jsonify({"success": False, "message": i18n.t("api_restore_bad_format")})
-    # Прапорці - лише справжні bool (раніше "0" вмикало Telegram/авто-reboot); перевірка ДО будь-якого запису
+
+    # ---- перевірка (жодних записів) ----
+    # Прапорці - лише справжні bool (раніше "0" вмикало Telegram/авто-reboot)
     for flag in ("telegram_enabled", "auto_reboot_enabled"):
         if flag in payload and not isinstance(payload[flag], bool) and not (flag == "telegram_enabled" and payload[flag] is None):
             return _bad_request(flag)
+    token, chat_ids = payload.get("telegram_bot_token"), payload.get("telegram_chat_ids")
+    if token is not None and not isinstance(token, str):
+        return _bad_request("telegram_bot_token")
+    if chat_ids is not None and not (isinstance(chat_ids, list)
+                                     and all(isinstance(c, (str, int)) and not isinstance(c, bool) for c in chat_ids)):
+        return _bad_request("telegram_chat_ids")
+    for key in ("dish_target_version", "router_target_version"):
+        if payload.get(key) and not isinstance(payload[key], str):
+            return _bad_request(key)
+    devices = payload.get("known_devices") or []
+    if not (isinstance(devices, list) and all(isinstance(d, dict) for d in devices)):
+        return _bad_request("known_devices")
+    env_params = payload.get("env_params") or {}
+    if not isinstance(env_params, dict):
+        return _bad_request("env_params")
+    validated_env, env_errors = config_editor.validate_values(env_params)
+    if env_errors:
+        return jsonify({"success": False, "message": i18n.t("api_restore_env_rejected", error="; ".join(env_errors))})
 
+    # ---- застосування ----
     # (ключ перекладу, параметри): відповідь - мовою інтерфейсу, журнал - українською
     restored: list[tuple[str, dict[str, Any]]] = []
+    settings: dict[str, str] = {}
+    if "telegram_bot_token" in payload or "telegram_chat_ids" in payload or "telegram_enabled" in payload:
+        settings.update(telegram_notify.telegram_config_settings(token=token, chat_ids=chat_ids, enabled=payload.get("telegram_enabled")))
+        restored.append(("rs_telegram", {}))
+    if "auto_reboot_enabled" in payload:
+        settings["auto_reboot_enabled"] = "1" if payload["auto_reboot_enabled"] else "0"
+        restored.append(("rs_auto_reboot", {}))
+    if payload.get("dish_target_version"):
+        settings["dish_target_version"] = payload["dish_target_version"]
+        restored.append(("rs_dish_target", {}))
+    if payload.get("router_target_version"):
+        settings["router_target_version"] = payload["router_target_version"]
+        restored.append(("rs_router_target", {}))
+
     try:
-        if "telegram_bot_token" in payload or "telegram_chat_ids" in payload or "telegram_enabled" in payload:
-            telegram_notify.set_telegram_config(
-                token=payload.get("telegram_bot_token"),
-                chat_ids=payload.get("telegram_chat_ids"),
-                enabled=payload.get("telegram_enabled"),
-            )
-            restored.append(("rs_telegram", {}))
-
-        if "auto_reboot_enabled" in payload:
-            db.set_auto_reboot_enabled(payload["auto_reboot_enabled"])
-            restored.append(("rs_auto_reboot", {}))
-
-        if payload.get("dish_target_version"):
-            db.set_setting("dish_target_version", payload["dish_target_version"])
-            restored.append(("rs_dish_target", {}))
-
-        if payload.get("router_target_version"):
-            db.set_setting("router_target_version", payload["router_target_version"])
-            restored.append(("rs_router_target", {}))
-
-        if payload.get("known_devices"):
-            added = db.merge_known_devices(payload["known_devices"])
-            restored.append(("rs_devices", {"added": added, "total": len(payload["known_devices"])}))
-
-        if payload.get("env_params"):
-            ok, msg = config_editor.save_values(payload["env_params"])
-            if ok:
-                restored.append(("rs_env_ok", {}))
-            else:
-                restored.append(("rs_env_error", {"error": msg}))
+        # env-файл першим: його збій (атомарний запис, нічого не змінює) лишає ВСЕ як було; транзакція БД
+        # нижче сама відкочується при винятку.
+        if validated_env:
+            ok, msg = config_editor.write_validated(validated_env)
+            if not ok:
+                return jsonify({"success": False, "message": i18n.t("api_restore_env_rejected", error=msg)})
+            restored.append(("rs_env_ok", {}))
+        added = db.apply_restore(settings, devices)
+        if devices:
+            restored.append(("rs_devices", {"added": added, "total": len(devices)}))
 
         def render(tr: Callable[..., str]) -> str:
             return ", ".join(tr(key, **kw) for key, kw in restored) or tr("rs_nothing")
